@@ -329,7 +329,13 @@ impl App {
                     painter.line_segment([pos2(x0, r.center().y), pos2(x1, r.center().y)], Stroke::new(1.0_f32, LANE_GRID()));
                 }
             }
-            draw_wave(&painter, r, &doc.audio, c, &v, sel, active, doc.amp_zoom);
+            // While the gain HUD is being turned, the part it will change is
+            // drawn at its new level (the selection, or the whole file).
+            let pre = (self.hud_gain.abs() > 0.05 && active).then(|| {
+                let (a, b) = doc.sel_range().unwrap_or((0, len));
+                (a, b, crate::dsp::util::db_to_lin(self.hud_gain))
+            });
+            draw_wave(&painter, r, &doc.audio, c, &v, sel, active, doc.amp_zoom, pre);
             // Beyond end of file.
             let xe = v.x(len as f64);
             if xe < r.right() {
@@ -985,6 +991,21 @@ impl App {
             painter.rect_filled(hud, 2.0, Color32::from_rgba_unmultiplied(58, 58, 58, 235));
             painter.rect_stroke(hud, 2.0, Stroke::new(1.0_f32, Color32::from_rgb(0x1e, 0x1e, 0x1e)));
             let c = pos2(hud.left() + 13.0, hud.center().y);
+            // The knob turns too: drag up or right for more, down or left for less.
+            let knob = ui.interact(Rect::from_center_size(c, vec2(18.0, 18.0)), ui.id().with(("hud_knob", doc.id)), Sense::click_and_drag());
+            if knob.hovered() || knob.dragged() {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+            }
+            if knob.dragged() {
+                let d = knob.drag_delta();
+                self.hud_gain = ((self.hud_gain + (d.x - d.y) * 0.1) * 10.0).round().clamp(-400.0, 400.0) / 10.0;
+            }
+            if knob.drag_stopped() && self.hud_gain.abs() > 0.05 {
+                self.actions.push(Action::ApplyGain(self.hud_gain));
+                self.hud_gain = 0.0;
+            }
+            let knob = knob.on_hover_text("Adjust Amplitude: drag the knob up or down");
+            let _ = knob;
             painter.circle_filled(c, 7.0, Color32::from_rgb(0x26, 0x26, 0x26));
             painter.circle_stroke(c, 7.0, Stroke::new(1.0_f32, Color32::from_rgb(0x70, 0x70, 0x70)));
             let angle = -std::f32::consts::FRAC_PI_2 + self.hud_gain / 40.0 * 2.4;
@@ -1144,7 +1165,13 @@ fn draw_wave(
     sel: Option<(usize, usize)>,
     active: bool,
     amp_zoom: f32,
+    // A gain to show on frames [a, b) before it's applied.
+    pre: Option<(usize, usize, f32)>,
 ) {
+    let gain_at = |i: usize| match pre {
+        Some((a, b, g)) if i >= a && i < b => g,
+        _ => 1.0,
+    };
     let mid = r.center().y;
     let amp = (r.height() * 0.5 - 1.0) * amp_zoom;
     let (col, col_sel) = if active { (WAVE(), WAVE_SEL()) } else { (WAVE_DIM(), WAVE_DIM()) };
@@ -1168,6 +1195,8 @@ fn draw_wave(
             let a = s0.max(0.0) as usize;
             let b = (s1.ceil() as usize).min(len).max(a + 1);
             let (lo, hi) = audio.min_max(c, a, b);
+            let g = gain_at(a);
+            let (lo, hi) = (lo * g, hi * g);
             let in_sel = sel.map(|(sa, sb)| a >= sa && a < sb).unwrap_or(false);
             let y0 = y(hi);
             let y1 = y(lo).max(y0 + 1.0);
@@ -1179,7 +1208,7 @@ fn draw_wave(
         let b = ((v.end.ceil() as usize) + 1).min(len);
         if b > a {
             let ch = audio.channel_range(c, a, b);
-            let pts: Vec<Pos2> = (a..b).map(|i| pos2(v.x(i as f64), y(ch[i - a]))).collect();
+            let pts: Vec<Pos2> = (a..b).map(|i| pos2(v.x(i as f64), y(ch[i - a] * gain_at(i)))).collect();
             if spp < 0.12 {
                 for pt in &pts {
                     p.line_segment([pos2(pt.x, mid), *pt], Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(47, 212, 140, 60)));
