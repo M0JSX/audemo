@@ -626,6 +626,21 @@ impl Audio {
         Audio { chans: Arc::new(v.iter().map(|c| Channel::from_samples(&c[..len])).collect()) }
     }
 
+    /// Like `from_vec`, but frees each channel's samples as soon as it has
+    /// been chunked, so a long effect result isn't held twice.
+    pub fn from_vec_owned(v: Vec<Vec<f32>>) -> Audio {
+        if v.is_empty() {
+            return Audio::empty(1);
+        }
+        let len = v.iter().map(|c| c.len()).min().unwrap_or(0);
+        let mut chans = Vec::with_capacity(v.len());
+        for c in v {
+            chans.push(Channel::from_samples(&c[..len]));
+            drop(c);
+        }
+        Audio { chans: Arc::new(chans) }
+    }
+
     pub fn len(&self) -> usize {
         self.chans.iter().map(|c| c.len).min().unwrap_or(0)
     }

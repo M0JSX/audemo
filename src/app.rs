@@ -2063,12 +2063,22 @@ impl App {
             });
             return;
         }
-        // Sample-by-sample effects run straight from the chunked audio.
-        if spec.is_none() && !def.generator && crate::dsp::blockwise::supports(def.id) {
-            let (src, active, doc_id, id) = (doc.audio.clone(), doc.active_ch.clone(), doc.id, def.id);
+        // Sample-by-sample effects, and effects with a streaming version
+        // (on stereo files), run straight from the chunked audio a block at
+        // a time: no copy of the selection is ever loaded.
+        let simple = crate::dsp::blockwise::supports(def.id);
+        if spec.is_none() && !def.generator && (simple || crate::dsp::blockwise::streams(def.id, &params, doc.n_ch())) {
+            let (src, active, doc_id, id, sr) = (doc.audio.clone(), doc.active_ch.clone(), doc.id, def.id, doc.sample_rate);
             self.last_effect = Some((idx, params.clone()));
             let kind = JobKind::Edit { doc_id, range: (a, b), active: active.clone(), new_rate: None, select: true };
-            self.spawn_job_progress(def.name.to_string(), kind, move |pr| crate::dsp::blockwise::run_with(id, &params, &src, a, b, &active, pr).map(JobOut::Audio));
+            self.spawn_job_progress(def.name.to_string(), kind, move |pr| {
+                let out = if simple {
+                    crate::dsp::blockwise::run_with(id, &params, &src, a, b, &active, pr)
+                } else {
+                    crate::dsp::blockwise::stream_with(id, &params, &src, a, b, &active, sr, pr)
+                };
+                out.map(JobOut::Audio)
+            });
             return;
         }
         // Everything else loads the selection; check before loading hours of it.
@@ -2110,13 +2120,29 @@ impl App {
             return;
         }
         let select = spec.is_none();
-        self.spawn_job(label, JobKind::Edit { doc_id, range: (a, b), active, new_rate: None, select }, move || {
+        let src = doc.audio.clone();
+        let act = active.clone();
+        self.spawn_job_out(label, JobKind::Edit { doc_id, range: (a, b), active, new_rate: None, select }, move || {
             let ctx = Ctx { sample_rate: sr, channels: n_ch, noise_print: np.as_ref(), sound_model: sm.as_ref() };
             let out = effects2[idx].run(&input, &ctx, &params)?;
-            Ok(match spec {
+            let mut out = match spec {
                 Some(shape) => crate::dsp::spectral::blend(&input, &out, &shape.shifted(-(a as f64)), sr),
                 None => out,
-            })
+            };
+            // Same length (most effects): hand back chunked audio, built here
+            // with the input already freed, so the selection is never held
+            // three times over. Channels left out of the edit are put back.
+            if out.len() == n_ch && out.iter().all(|c| c.len() == b - a) {
+                drop(input);
+                for (c, ch) in out.iter_mut().enumerate() {
+                    if !act.get(c).copied().unwrap_or(true) {
+                        *ch = Vec::new();
+                        *ch = src.channel_range(c, a, b);
+                    }
+                }
+                return Ok(JobOut::Audio(Audio::from_vec_owned(out)));
+            }
+            Ok(JobOut::Chans(out))
         });
     }
 

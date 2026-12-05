@@ -15,6 +15,60 @@ pub fn supports(id: &str) -> bool {
     matches!(id, "invert" | "silence" | "amplify" | "normalize" | "fade_in" | "fade_out")
 }
 
+/// Effects run block by block through their real-time versions (which match
+/// the whole-selection versions sample for sample) on stereo files: EQs,
+/// filters, dynamics, delays, modulation, reverb and so on. Not the limiter
+/// (its look-ahead delays the output) or plug-ins.
+pub fn streams(id: &str, p: &Params, n_ch: usize) -> bool {
+    n_ch == 2
+        && id != "hard_limiter"
+        && super::effects::rt::RT_EFFECTS.contains(&id)
+        // Removing DC by the average needs the whole selection first.
+        && (id != "dc_offset" || p.c("method") == 1)
+}
+
+/// Run a streaming effect over frames [a, b) of a stereo file a block at a
+/// time, reporting progress. Channels that aren't active pass through.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_with(id: &str, p: &Params, src: &Audio, a: usize, b: usize, active: &[bool], sr: u32, progress: &crate::export::Progress) -> Result<Audio, String> {
+    let len = b.saturating_sub(a);
+    if len == 0 || src.n_ch() != 2 {
+        return Err("Nothing selected to process.".into());
+    }
+    let mut fx = super::effects::rt::make(id, p, sr).ok_or_else(|| format!("{id} can't be processed block by block."))?;
+    let on = |c: usize| active.get(c).copied().unwrap_or(true);
+    let mut out = Builder::new(2);
+    let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+    let mut pos = 0;
+    while pos < len {
+        let n = BLOCK.min(len - pos);
+        l.resize(n, 0.0);
+        r.resize(n, 0.0);
+        src.read(0, a + pos, &mut l);
+        src.read(1, a + pos, &mut r);
+        let (dl, dr) = ((!on(0)).then(|| l.clone()), (!on(1)).then(|| r.clone()));
+        fx.process(&mut l, &mut r);
+        if let Some(d) = dl {
+            l = d;
+        }
+        if let Some(d) = dr {
+            r = d;
+        }
+        for s in l.iter_mut().chain(r.iter_mut()) {
+            if !s.is_finite() {
+                *s = 0.0;
+            }
+        }
+        out.push(&[l.clone(), r.clone()]);
+        pos += n;
+        progress.set(pos as f32 / len as f32);
+        if progress.cancelled() {
+            return Err(crate::io::CANCELLED.into());
+        }
+    }
+    Ok(out.finish())
+}
+
 /// Per-sample operation: (channel, frame offset in the selection, sample) → sample.
 enum Op {
     Gain(Vec<f32>),
@@ -148,6 +202,40 @@ mod tests {
     use super::*;
     use crate::dsp::effects::{registry, Ctx};
     use crate::dsp::params::Value;
+
+    #[test]
+    fn streamed_effects_match_whole_selection_versions() {
+        let len = 150_000;
+        let mk = |ph: f32| (0..len).map(|i| (i as f32 * 0.003 + ph).sin() * 0.5 + ((i * 7919 % 1000) as f32 / 1000.0 - 0.5) * 0.1).collect::<Vec<f32>>();
+        let chans = vec![mk(0.0), mk(1.3)];
+        let src = Audio::from(chans.clone());
+        let (a, b) = (1_000, 140_000);
+        let input: Vec<Vec<f32>> = chans.iter().map(|c| c[a..b].to_vec()).collect();
+        let sr = 48000;
+        let ctx = Ctx { sample_rate: sr, channels: 2, noise_print: None, sound_model: None };
+        let defs = registry();
+        for id in ["parametric_eq", "dynamics", "studio_reverb", "echo", "chorus", "noise_gate"] {
+            let def = defs.iter().find(|d| d.id == id).unwrap();
+            let p = def.default_params();
+            assert!(streams(id, &p, 2));
+            let want = def.run(&input, &ctx, &p).unwrap();
+            let got = stream_with(id, &p, &src, a, b, &[true, true], sr, &crate::export::Progress::default()).unwrap();
+            assert_eq!(got.len(), b - a);
+            let mut worst = 0.0f32;
+            for c in 0..2 {
+                for i in (0..b - a).step_by(37) {
+                    worst = worst.max((want[c][i] - got.sample(c, i)).abs());
+                }
+            }
+            assert!(worst < 2e-4, "{id}: {worst}");
+        }
+        // Inactive channels pass through untouched.
+        let def = defs.iter().find(|d| d.id == "echo").unwrap();
+        let got = stream_with("echo", &def.default_params(), &src, a, b, &[true, false], sr, &crate::export::Progress::default()).unwrap();
+        assert_eq!(got.sample(1, 5000), chans[1][a + 5000]);
+        assert!(!streams("hard_limiter", &def.default_params(), 2));
+        assert!(!streams("echo", &def.default_params(), 1));
+    }
 
     #[test]
     fn matches_whole_selection_effects() {
