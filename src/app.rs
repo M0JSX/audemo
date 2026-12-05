@@ -2092,6 +2092,7 @@ impl App {
         let sr = doc.sample_rate;
         let n_ch = doc.n_ch();
         let active = doc.active_ch.clone();
+        let src = doc.audio.clone();
         let doc_id = doc.id;
         let doc_name = doc.name.clone();
         let np = self.noise_print.clone();
@@ -2120,7 +2121,6 @@ impl App {
             return;
         }
         let select = spec.is_none();
-        let src = doc.audio.clone();
         let act = active.clone();
         self.spawn_job_out(label, JobKind::Edit { doc_id, range: (a, b), active, new_rate: None, select }, move || {
             let ctx = Ctx { sample_rate: sr, channels: n_ch, noise_print: np.as_ref(), sound_model: sm.as_ref() };
